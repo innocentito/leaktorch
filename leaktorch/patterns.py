@@ -3,24 +3,36 @@ leaktorch/patterns.py
 Secret pattern definitions and pattern management
 """
 
+import fnmatch
 import re
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 from dataclasses import dataclass
 
 
 @dataclass
 class PatternConfig:
-    """Configuration for a secret pattern"""
+    """
+    Configuration for a secret pattern
+
+    If the pattern defines a named group ``secret``, only that group is
+    reported, masked and entropy-checked (e.g. the value of ``api_key = "..."``,
+    not the key name). Otherwise the whole match is the secret.
+    """
     name: str
     pattern: str
     severity: str
     description: str = ""
     reduce_severity_if_in_comment: bool = True
     reduce_severity_if_in_test: bool = True
+    # Minimum Shannon entropy of the secret; None disables the check
+    min_entropy: Optional[float] = None
+    # Only for keyword-based patterns (api_key = ...). Token formats like
+    # AKIA[0-9A-Z]{16} are case-sensitive and would over-match otherwise
+    ignore_case: bool = False
     
     def compile(self):
         """Compile the regex pattern"""
-        return re.compile(self.pattern, re.IGNORECASE)
+        return re.compile(self.pattern, re.IGNORECASE if self.ignore_case else 0)
 
 
 class PatternRegistry:
@@ -48,16 +60,18 @@ class PatternRegistry:
         
         self.register(PatternConfig(
             name='AWS Secret Key',
-            pattern=r'aws(.{0,20})?[\'"][0-9a-zA-Z\/+]{40}[\'"]',
+            pattern=r'aws(.{0,20})?[\'"](?P<secret>[0-9a-zA-Z\/+]{40})[\'"]',
             severity=self.CRITICAL,
-            description='AWS Secret Access Key'
+            description='AWS Secret Access Key',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='AWS Session Token',
-            pattern=r'aws.{0,20}token[\'"\s]*[:=][\'"\s]*[A-Za-z0-9/+=]{100,}',
+            pattern=r'aws.{0,20}token[\'"\s]*[:=][\'"\s]*(?P<secret>[A-Za-z0-9/+=]{100,})',
             severity=self.CRITICAL,
-            description='AWS Session Token'
+            description='AWS Session Token',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
@@ -214,21 +228,23 @@ class PatternRegistry:
         
         self.register(PatternConfig(
             name='Bearer Token',
-            pattern=r'[Bb]earer\s+[a-zA-Z0-9\-._~+/]+=*',
+            pattern=r'bearer\s+(?P<secret>[a-zA-Z0-9\-._~+/]{20,}=*)',
             severity=self.HIGH,
-            description='Bearer Token'
+            description='Bearer Token',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Heroku API Key',
-            pattern=r'[hH][eE][rR][oO][kK][uU].*[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}',
+            pattern=r'heroku.*(?P<secret>[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})',
             severity=self.HIGH,
-            description='Heroku API Key'
+            description='Heroku API Key',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Azure Connection String',
-            pattern=r'DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[^;]+',
+            pattern=r'DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=(?P<secret>[^;\s\'"]+)',
             severity=self.CRITICAL,
             description='Azure Storage Connection String'
         ))
@@ -249,44 +265,52 @@ class PatternRegistry:
         
         self.register(PatternConfig(
             name='Database Connection String',
-            pattern=r'(mongodb|mysql|postgresql|postgres|redis):\/\/[^\s:]+:[^\s@]+@[^\s\/]+',
+            pattern=r'(mongodb(\+srv)?|mysql|postgresql|postgres|redis|amqp):\/\/[^\s:\/@]+:(?P<secret>[^\s@\/]+)@[^\s\/]+',
             severity=self.HIGH,
             description='Database Connection String with Credentials'
         ))
         
         self.register(PatternConfig(
             name='JDBC Connection String',
-            pattern=r'jdbc:[^\s]+password=[^\s;]+',
+            pattern=r'jdbc:[^\s]+password=(?P<secret>[^\s;&\'"]+)',
             severity=self.HIGH,
-            description='JDBC Connection String'
+            description='JDBC Connection String',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Generic API Key',
-            pattern=r'[Aa][Pp][Ii][_\-\s]?[Kk][Ee][Yy][\'"\s]*[:=][\'"\s]*[0-9a-zA-Z]{32,45}',
+            pattern=r'api[_\-\s]?key[\'"\s]*[:=][\'"\s]*(?P<secret>[0-9a-zA-Z]{32,45})(?![0-9a-zA-Z])',
             severity=self.HIGH,
-            description='Generic API Key Pattern'
+            description='Generic API Key Pattern',
+            min_entropy=3.5,
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Generic Secret',
-            pattern=r'[Ss][Ee][Cc][Rr][Ee][Tt][\'"\s]*[:=][\'"\s]*[0-9a-zA-Z]{32,45}',
+            pattern=r'secret[\'"\s]*[:=][\'"\s]*(?P<secret>[0-9a-zA-Z]{32,45})(?![0-9a-zA-Z])',
             severity=self.HIGH,
-            description='Generic Secret Pattern'
+            description='Generic Secret Pattern',
+            min_entropy=3.5,
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Generic Token',
-            pattern=r'[Tt][Oo][Kk][Ee][Nn][\'"\s]*[:=][\'"\s]*[0-9a-zA-Z]{32,45}',
+            pattern=r'token[\'"\s]*[:=][\'"\s]*(?P<secret>[0-9a-zA-Z]{32,45})(?![0-9a-zA-Z])',
             severity=self.HIGH,
-            description='Generic Token Pattern'
+            description='Generic Token Pattern',
+            min_entropy=3.5,
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
             name='Password in Code',
-            pattern=r'[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][\'"\s]*[:=][\'"\s]*[^\s\'\"]{8,}',
+            pattern=r'password[\'"\s]*[:=][\'"\s]*(?P<secret>[^\s\'"=][^\s\'"]{7,})',
             severity=self.MEDIUM,
-            description='Hardcoded Password'
+            description='Hardcoded Password',
+            ignore_case=True
         ))
         
         self.register(PatternConfig(
@@ -305,7 +329,7 @@ class PatternRegistry:
         
         self.register(PatternConfig(
             name='Docker Auth',
-            pattern=r'"auth":\s*"[A-Za-z0-9+/=]{40,}"',
+            pattern=r'"auth":\s*"(?P<secret>[A-Za-z0-9+/=]{40,})"',
             severity=self.HIGH,
             description='Docker Registry Authentication'
         ))
@@ -416,35 +440,49 @@ class FileFilter:
         '.lock', '.sum', '.mod'
     }
     
+    # Directories, matched as whole path segments (glob patterns allowed).
+    # Entries with a "/" match that sequence of segments. Test directories are
+    # deliberately not skipped: findings there get a reduced severity instead.
+    # Virtualenvs are detected by their pyvenv.cfg, whatever they are called.
     SKIP_PATHS: Set[str] = {
-        'node_modules/', 'vendor/', '.git/', 'dist/', 'build/',
-        'test/', 'tests/', '__pycache__/', '.pytest_cache/',
-        'coverage/', '.coverage', 'venv/', 'env/', '.venv/',
-        '.tox/', 'htmlcov/', '.eggs/', '*.egg-info/',
-        'target/', 'bin/', 'obj/', '.gradle/',
-        '.idea/', '.vscode/', '.vs/',
-        'public/assets/', 'static/vendor/'
+        'node_modules', 'vendor', '.git', 'dist', 'build',
+        '__pycache__', '.pytest_cache', '.mypy_cache', 'coverage', 'htmlcov',
+        'venv', '.venv', '.tox', '.eggs', '*.egg-info',
+        'target', 'obj', '.gradle',
+        '.idea', '.vscode', '.vs',
+        'public/assets', 'static/vendor'
     }
     
     SKIP_FILENAMES: Set[str] = {
         'package-lock.json', 'yarn.lock', 'poetry.lock', 'Pipfile.lock',
-        'go.sum', 'Cargo.lock', 'composer.lock', 'Gemfile.lock'
+        'go.sum', 'Cargo.lock', 'composer.lock', 'Gemfile.lock', '.coverage'
     }
+    
+    @classmethod
+    def is_skipped_dir(cls, dir_path: str) -> bool:
+        """Check if a directory (relative path) matches a skip entry"""
+        segments = [seg for seg in dir_path.replace('\\', '/').split('/') if seg and seg != '.']
+        for entry in cls.SKIP_PATHS:
+            entry_segments = entry.split('/')
+            n = len(entry_segments)
+            for i in range(len(segments) - n + 1):
+                if all(fnmatch.fnmatchcase(seg, pat) for seg, pat in zip(segments[i:i + n], entry_segments)):
+                    return True
+        return False
     
     @classmethod
     def should_skip(cls, file_path: str) -> bool:
         """Check if file should be skipped"""
-        if any(file_path.endswith(ext) for ext in cls.SKIP_EXTENSIONS):
-            return True
+        file_path = file_path.replace('\\', '/')
+        dir_path, _, filename = file_path.rpartition('/')
         
-        if any(skip_path in file_path for skip_path in cls.SKIP_PATHS):
-            return True
-        
-        filename = file_path.split('/')[-1]
         if filename in cls.SKIP_FILENAMES:
             return True
         
-        return False
+        if any(filename.lower().endswith(ext) for ext in cls.SKIP_EXTENSIONS):
+            return True
+        
+        return cls.is_skipped_dir(dir_path)
     
     @classmethod
     def add_skip_extension(cls, extension: str):
@@ -455,5 +493,5 @@ class FileFilter:
     
     @classmethod
     def add_skip_path(cls, path: str):
-        """Add a path pattern to skip list"""
-        cls.SKIP_PATHS.add(path)
+        """Add a directory (or segment sequence like "public/assets") to skip"""
+        cls.SKIP_PATHS.add(path.strip('/'))

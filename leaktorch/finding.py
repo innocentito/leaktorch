@@ -1,6 +1,9 @@
 import math
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
+
+from .utils import mask_secret
 
 
 @dataclass
@@ -15,7 +18,7 @@ class Finding:
     severity: str
     commit_hash: Optional[str] = None
     entropy: Optional[float] = None
-    is_in_gitignore: bool = False  # NEW: Track if file is in .gitignore
+    is_in_gitignore: bool = False
     
     def __post_init__(self):
         """Calculate entropy after initialization"""
@@ -31,25 +34,40 @@ class Finding:
         if not string:
             return 0.0
         
-        entropy = 0.0
-        for x in range(256):
-            p_x = float(string.count(chr(x))) / len(string)
-            if p_x > 0:
-                entropy += - p_x * math.log2(p_x)
-        return entropy
+        length = len(string)
+        return sum(
+            -(count / length) * math.log2(count / length)
+            for count in Counter(string).values()
+        )
     
-    def to_dict(self) -> dict:
+    def display_match(self, mask: bool = True, visible_chars: int = 3) -> str:
+        """Matched secret, masked unless mask is False"""
+        if mask:
+            return mask_secret(self.matched_string, visible_chars=visible_chars)
+        return self.matched_string
+
+    def display_line(self, mask: bool = True, visible_chars: int = 3) -> str:
+        """Stripped source line with the secret masked unless mask is False"""
+        line = self.line_content.strip()
+        if mask and self.matched_string:
+            line = line.replace(
+                self.matched_string,
+                mask_secret(self.matched_string, visible_chars=visible_chars)
+            )
+        return line
+
+    def to_dict(self, mask_secrets: bool = True) -> dict:
         """Convert finding to dictionary for serialization"""
         return {
             'type': self.secret_type,
             'severity': self.severity,
             'file': self.file_path,
             'line': self.line_number,
-            'content': self.line_content.strip(),
-            'matched': self.matched_string,
+            'content': self.display_line(mask_secrets),
+            'matched': self.display_match(mask_secrets),
             'entropy': round(self.entropy, 2) if self.entropy else 0.0,
             'commit': self.commit_hash[:8] if self.commit_hash else None,
-            'in_gitignore': self.is_in_gitignore  # NEW
+            'in_gitignore': self.is_in_gitignore
         }
     
     def __str__(self) -> str:

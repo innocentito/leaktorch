@@ -4,10 +4,11 @@ Git repository operations and history scanning
 """
 
 import os
+import re
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Generator, Tuple, Optional
+from typing import Callable, Generator, Optional, Set, Tuple
 from datetime import datetime
 from git import Repo, GitCommandError, Commit
 from .exceptions import RepositoryError
@@ -33,14 +34,17 @@ class GitHandler:
         self.cleanup()
     
     def open_local_repo(self) -> bool:
-        """Open a local git repository"""
+        """
+        Open a local git repository
+        
+        Raises:
+            RepositoryError: If the path is not a git repository
+        """
         try:
             self.repo = Repo(self.repo_path)
             return True
         except Exception as e:
-            if self.verbose:
-                print(f"Error opening repository: {e}")
-            return False
+            raise RepositoryError(f"Not a git repository: {self.repo_path} ({type(e).__name__})") from e
     
     def clone_remote_repo(self, repo_url: str, depth: Optional[int] = None) -> bool:
         """
@@ -66,26 +70,31 @@ class GitHandler:
             return True
             
         except GitCommandError as e:
-            logger.error(f"Failed to clone repository: {e}")
-            raise RepositoryError(f"Could not clone {repo_url}") from e
+            detail = (e.stderr or '').strip().splitlines()
+            reason = detail[-1] if detail else str(e)
+            raise RepositoryError(f"Could not clone {repo_url}: {reason}") from e
         except Exception as e:
-            logger.error(f"Unexpected error: {e}")
-            raise RepositoryError(f"Unexpected error cloning {repo_url}") from e
+            raise RepositoryError(f"Unexpected error cloning {repo_url}: {e}") from e
     
     def cleanup(self):
         """Remove temporary directory if created"""
         if self.is_temp and self.temp_dir and os.path.exists(self.temp_dir):
             try:
                 shutil.rmtree(self.temp_dir)
-                if self.verbose:
-                    print(f"Cleaned up temporary directory: {self.temp_dir}")
+                logger.debug(f"Cleaned up temporary directory: {self.temp_dir}")
             except Exception as e:
-                if self.verbose:
-                    print(f"Warning: Failed to cleanup temp directory: {e}")
+                logger.warning(f"Failed to clean up temporary directory {self.temp_dir}: {e}")
     
-    def get_current_files(self) -> Generator[Path, None, None]:
+    def get_current_files(
+        self,
+        skip_dir: Optional[Callable[[str], bool]] = None
+    ) -> Generator[Path, None, None]:
         """
         Generator that yields all files in the current working tree
+        
+        Args:
+            skip_dir: Returns True for repo-relative directory paths that should
+                not be descended into. .git and virtualenvs are always skipped.
         
         Yields:
             Path: File paths in the repository
@@ -94,9 +103,17 @@ class GitHandler:
             return
         
         for root, dirs, files in os.walk(self.repo_path):
-            if '.git' in root:
-                continue
-            
+            # Pruning dirs in place keeps os.walk out of node_modules, venvs etc.
+            kept = []
+            for d in dirs:
+                dir_path = Path(root) / d
+                if d == '.git' or (dir_path / 'pyvenv.cfg').exists():
+                    continue
+                if skip_dir and skip_dir(self.get_relative_path(dir_path)):
+                    continue
+                kept.append(d)
+            dirs[:] = kept
+
             for file in files:
                 file_path = Path(root) / file
                 yield file_path
@@ -115,8 +132,7 @@ class GitHandler:
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 return f.read()
         except Exception as e:
-            if self.verbose:
-                print(f"Error reading {file_path}: {e}")
+            logger.warning(f"Error reading {file_path}: {e}")
             return None
     
     def iter_commits(
@@ -124,7 +140,8 @@ class GitHandler:
         max_count: Optional[int] = None,
         since: Optional[str] = None,
         until: Optional[str] = None,
-        branch: Optional[str] = None
+        branch: Optional[str] = None,
+        reverse: bool = False
     ) -> Generator[Commit, None, None]:
         """
         Generator that yields commits in the repository
@@ -134,11 +151,16 @@ class GitHandler:
             since: Only commits after this date (ISO format: '2024-01-01' or datetime)
             until: Only commits before this date (ISO format: '2024-12-31' or datetime)
             branch: Specific branch to scan (default: current branch)
+            reverse: Oldest commit first
         
         Yields:
             Commit: Git commit objects
         """
         if not self.repo:
+            return
+        
+        if not self.repo.head.is_valid():
+            logger.debug("Repository has no commits, skipping history")
             return
         
         try:
@@ -160,34 +182,59 @@ class GitHandler:
             if branch:
                 kwargs['rev'] = branch
             
+            if reverse:
+                kwargs['reverse'] = True
+            
             for commit in self.repo.iter_commits(**kwargs):
                 yield commit
                 
         except Exception as e:
-            if self.verbose:
-                print(f"Error iterating commits: {e}")
+            # Not fatal, but the history scan is incomplete: always visible
+            logger.warning(f"Error iterating commits, history scan incomplete: {e}")
     
-    def get_commit_files(self, commit: Commit) -> Generator[Tuple[str, str], None, None]:
+    def get_commit_files(
+        self,
+        commit: Commit,
+        seen_blobs: Optional[Set[str]] = None,
+        skip_path: Optional[Callable[[str], bool]] = None,
+        max_size: Optional[int] = None
+    ) -> Generator[Tuple[str, str], None, None]:
         """
         Generator that yields files and their content from a commit
         
         Args:
             commit: Git commit object
+            seen_blobs: Blob SHAs already scanned; matching blobs are skipped and
+                new ones are added. Shared across commits, this scans every
+                distinct file content once instead of once per commit.
+            skip_path: Returns True for paths that should not be read
+            max_size: Skip blobs larger than this many bytes
         
         Yields:
             Tuple[str, str]: (file_path, file_content)
         """
         try:
             for item in commit.tree.traverse():
-                if item.type == 'blob':
-                    try:
-                        content = item.data_stream.read().decode('utf-8', errors='ignore')
-                        yield (item.path, content)
-                    except Exception:
-                        pass
+                if item.type != 'blob':
+                    continue
+                if seen_blobs is not None:
+                    if item.hexsha in seen_blobs:
+                        continue
+                    seen_blobs.add(item.hexsha)
+                if skip_path and skip_path(item.path):
+                    continue
+                if max_size is not None and item.size > max_size:
+                    continue
+                try:
+                    data = item.data_stream.read()
+                except Exception as e:
+                    logger.debug(f"Could not read {item.path} in {commit.hexsha[:8]}: {e}")
+                    continue
+                if b'\x00' in data[:8192]:  # binary
+                    continue
+                yield (item.path, data.decode('utf-8', errors='ignore'))
         except Exception as e:
-            if self.verbose:
-                print(f"Error reading commit {commit.hexsha[:8]}: {e}")
+            logger.warning(f"Error reading commit {commit.hexsha[:8]}, skipped: {e}")
     
     def get_commit_count(self) -> int:
         """Get total number of commits in repository"""
@@ -238,6 +285,10 @@ class GitHandler:
         except Exception:
             return None
     
+    # scp-like syntax: user@host:path (but not a URL with "://")
+    _SCP_LIKE_RE = re.compile(r'^[\w.-]+@[\w.-]+:(?!//)')
+    _REMOTE_SCHEMES = ('http://', 'https://', 'ssh://', 'git://', 'file://', 'git+ssh://', 'ssh+git://')
+
     @staticmethod
     def is_remote_url(path: str) -> bool:
         """
@@ -247,11 +298,11 @@ class GitHandler:
             path: Path or URL to check
         
         Returns:
-            bool: True if it's a remote URL
+            bool: True if it's a remote URL (an existing local path never is)
         """
+        if os.path.exists(path):
+            return False
         return (
-            path.startswith('http://') or
-            path.startswith('https://') or
-            path.startswith('git@') or
-            path.startswith('ssh://')
+            path.lower().startswith(GitHandler._REMOTE_SCHEMES) or
+            bool(GitHandler._SCP_LIKE_RE.match(path))
         )

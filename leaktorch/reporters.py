@@ -3,11 +3,13 @@ leaktorch/reporters.py
 Output formatting and reporting for scan results
 """
 
+import csv
+import io
 import json
 from datetime import datetime
 from typing import List, Dict
 from abc import ABC, abstractmethod
-from .utils import mask_secret, truncate_string
+from .utils import truncate_string
 
 try:
     from colorama import Fore, Style, init
@@ -25,11 +27,18 @@ from .finding import Finding
 
 class Reporter(ABC):
     """Base class for all reporters"""
-    
+
+    def __init__(self, mask_secrets: bool = True):
+        self.mask_secrets = mask_secrets
+
     @abstractmethod
     def report(self, findings: List[Finding], statistics: Dict) -> str:
         """Generate report from findings"""
-        pass
+
+    def save(self, findings: List[Finding], statistics: Dict, output_path: str):
+        """Write the report to a file (always UTF-8, reports contain emoji)"""
+        with open(output_path, 'w', encoding='utf-8', newline='') as f:
+            f.write(self.report(findings, statistics))
 
 
 class ConsoleReporter(Reporter):
@@ -53,14 +62,14 @@ class ConsoleReporter(Reporter):
         Console reporter.
         
         Args:
-            show_banner: Ob das ASCII-Banner angezeigt werden soll.
-            verbose: Zukünftig für detailliertere Ausgaben nutzbar.
-            mask_secrets: Ob gefundene Secrets maskiert werden sollen.
-            quiet: Wenn True, schreibt der Reporter NICHTS auf stdout.
+            show_banner: Print the ASCII banner as part of report()
+            verbose: Reserved for more detailed output
+            mask_secrets: Mask secrets in matches and source lines
+            quiet: Write nothing to stdout
         """
+        super().__init__(mask_secrets)
         self.show_banner = show_banner
         self.verbose = verbose
-        self.mask_secrets = mask_secrets
         self.quiet = quiet
     
     def print_banner(self):
@@ -95,13 +104,9 @@ class ConsoleReporter(Reporter):
         if finding.commit_hash:
             print(f"  Commit: {finding.commit_hash[:8]}")
         
-        if self.mask_secrets:
-            masked = mask_secret(finding.matched_string, visible_chars=3)
-            print(f"  Match: {masked}")
-        else:
-            print(f"  Match: {finding.matched_string}")
+        print(f"  Match: {finding.display_match(self.mask_secrets)}")
         
-        line_display = truncate_string(finding.line_content.strip(), max_length=100)
+        line_display = truncate_string(finding.display_line(self.mask_secrets), max_length=100)
         print(f"  Line: {line_display}")
         print(f"  Entropy: {finding.entropy:.2f}")
     
@@ -169,7 +174,6 @@ class ConsoleReporter(Reporter):
     
     def report(self, findings: List[Finding], statistics: Dict) -> str:
         """Generate console report"""
-        # Quiet-Modus: überhaupt nichts auf stdout schreiben
         if self.quiet:
             return ""
         
@@ -201,42 +205,22 @@ class JSONReporter(Reporter):
     """JSON output format"""
     
     def __init__(self, pretty: bool = True, mask_secrets: bool = True):
+        super().__init__(mask_secrets)
         self.pretty = pretty
-        self.mask_secrets = mask_secrets
     
     def report(self, findings: List[Finding], statistics: Dict) -> str:
         """Generate JSON report"""
-        findings_data = []
-        for f in findings:
-            data = f.to_dict()
-            if self.mask_secrets:
-                data['matched'] = mask_secret(f.matched_string, visible_chars=3)
-            findings_data.append(data)
-        
         report = {
             'scan_date': datetime.now().isoformat(),
             'statistics': statistics,
-            'findings': findings_data
+            'findings': [f.to_dict(mask_secrets=self.mask_secrets) for f in findings]
         }
         
-        if self.pretty:
-            return json.dumps(report, indent=2)
-        else:
-            return json.dumps(report)
-    
-    def save(self, findings: List[Finding], statistics: Dict, output_path: str):
-        """Save JSON report to file"""
-        report_json = self.report(findings, statistics)
-        
-        with open(output_path, 'w') as f:
-            f.write(report_json)
+        return json.dumps(report, indent=2 if self.pretty else None, ensure_ascii=False)
 
 
 class MarkdownReporter(Reporter):
     """Markdown output format"""
-    
-    def __init__(self, mask_secrets: bool = True):
-        self.mask_secrets = mask_secrets
     
     def report(self, findings: List[Finding], statistics: Dict) -> str:
         """Generate Markdown report"""
@@ -288,13 +272,9 @@ class MarkdownReporter(Reporter):
                             lines.append(f"- **Commit:** `{finding.commit_hash[:8]}`")
                         lines.append(f"- **Entropy:** {finding.entropy:.2f}")
                         
-                        if self.mask_secrets:
-                            masked = mask_secret(finding.matched_string, visible_chars=3)
-                            lines.append(f"- **Match:** `{masked}`")
-                        else:
-                            lines.append(f"- **Match:** `{finding.matched_string}`")
+                        lines.append(f"- **Match:** `{finding.display_match(self.mask_secrets)}`")
                         
-                        content = finding.line_content.strip()[:100]
+                        content = truncate_string(finding.display_line(self.mask_secrets), max_length=100)
                         lines.append(f"- **Line:** `{content}`\n")
         else:
             lines.append("## Results\n")
@@ -306,34 +286,25 @@ class MarkdownReporter(Reporter):
 class CSVReporter(Reporter):
     """CSV output format"""
     
-    def __init__(self, mask_secrets: bool = True):
-        self.mask_secrets = mask_secrets
-    
     def report(self, findings: List[Finding], statistics: Dict) -> str:
         """Generate CSV report"""
-        lines = []
-        
-        lines.append("Severity,Type,File,Line,Commit,Entropy,Match,Content")
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
+        writer.writerow(['Severity', 'Type', 'File', 'Line', 'Commit', 'Entropy', 'Match', 'Content'])
         
         for finding in findings:
-            commit = finding.commit_hash[:8] if finding.commit_hash else ""
-            content = finding.line_content.strip().replace('"', '""')[:100]
-            
-            if self.mask_secrets:
-                match = mask_secret(finding.matched_string, visible_chars=3)
-            else:
-                match = finding.matched_string
-            
-            match = match.replace('"', '""')
-            
-            line = (
-                f'"{finding.severity}","{finding.secret_type}",'
-                f'"{finding.file_path}",{finding.line_number},"{commit}",'
-                f'{finding.entropy:.2f},"{match}","{content}"'
-            )
-            lines.append(line)
+            writer.writerow([
+                finding.severity,
+                finding.secret_type,
+                finding.file_path,
+                finding.line_number,
+                finding.commit_hash[:8] if finding.commit_hash else '',
+                f'{finding.entropy:.2f}',
+                finding.display_match(self.mask_secrets),
+                truncate_string(finding.display_line(self.mask_secrets), max_length=100),
+            ])
         
-        return "\n".join(lines)
+        return buffer.getvalue()
 
 
 class SummaryReporter(Reporter):
@@ -384,7 +355,7 @@ class ReporterFactory:
         Args:
             reporter_type: Type of reporter ('console', 'json', 'markdown', 'csv', 'summary')
             **kwargs: Additional arguments for the reporter
-                      z.B. quiet=True, mask_secrets=False, pretty=False
+                      e.g. mask_secrets=False, pretty=False (json only)
         
         Returns:
             Reporter instance

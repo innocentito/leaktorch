@@ -1,0 +1,5 @@
+# LeakTorch whitelist, see README "Whitelist"
+
+# The pattern definitions themselves contain secret-like regex source
+# (e.g. "jdbc:...password=..."), in the current tree and in history
+file: leaktorch/patterns.py
