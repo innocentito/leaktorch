@@ -1,5 +1,6 @@
 import sys
 import argparse
+import logging
 from pathlib import Path
 
 from leaktorch import (
@@ -7,8 +8,17 @@ from leaktorch import (
     PatternRegistry,
     GitHandler,
     ReporterFactory,
+    LeakTorchError,
+    setup_logger,
     __version__
 )
+
+SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']
+
+# Exit codes
+EXIT_CLEAN = 0      # no findings at or above --fail-on
+EXIT_FINDINGS = 1   # findings at or above --fail-on
+EXIT_ERROR = 2      # scan could not run (bad path, clone failed, ...)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -36,7 +46,7 @@ Examples:
   leaktorch /path/to/repo -o report.md --format markdown
   
   # Verbose output with custom entropy threshold
-  leaktorch /path/to/repo -v --entropy 5.0
+  leaktorch /path/to/repo -v --entropy 4.0
   
   # Use whitelist file
   leaktorch /path/to/repo --whitelist .leaktorch-ignore
@@ -47,10 +57,18 @@ Examples:
   # Show secrets unmasked (CAUTION!)
   leaktorch /path/to/repo --show-secrets
   
+  # Only fail the build for HIGH and CRITICAL findings
+  leaktorch /path/to/repo --fail-on HIGH
+  
   # List all available patterns
   leaktorch --list-patterns
 
-For more information: https://github.com/leaktorch/leaktorch
+Exit codes:
+  0  no findings (at or above --fail-on)
+  1  findings (at or above --fail-on)
+  2  error, nothing was scanned
+
+For more information: https://github.com/innocentito/leaktorch
         """
     )
     
@@ -69,9 +87,10 @@ For more information: https://github.com/leaktorch/leaktorch
     scan_group.add_argument(
         '--entropy',
         type=float,
-        default=4.5,
+        default=None,
         metavar='THRESHOLD',
-        help='Entropy threshold for generic patterns (default: 4.5)'
+        help='Entropy threshold for the secret value of generic patterns '
+             '(default: per pattern, 3.5; hex values get 0.5 less)'
     )
     scan_group.add_argument(
         '--include-gitignored',
@@ -88,7 +107,8 @@ For more information: https://github.com/leaktorch/leaktorch
     scan_group.add_argument(
         '--whitelist',
         metavar='FILE',
-        help='Path to whitelist file (default: .leaktorch-ignore)'
+        help='Path to whitelist file (default: .leaktorch-ignore in the root '
+             'of a local repository)'
     )
     
     output_group = parser.add_argument_group('Output Options')
@@ -114,7 +134,7 @@ For more information: https://github.com/leaktorch/leaktorch
         help='Hide the banner'
     )
     output_group.add_argument(
-        '--quiet',
+        '-q', '--quiet',
         action='store_true',
         help='Minimal output (only show summary)'
     )
@@ -132,8 +152,16 @@ For more information: https://github.com/leaktorch/leaktorch
     )
     pattern_group.add_argument(
         '--severity',
-        choices=['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'],
+        choices=SEVERITIES,
         help='Only show findings of this severity level'
+    )
+    pattern_group.add_argument(
+        '--fail-on',
+        choices=SEVERITIES,
+        default='LOW',
+        metavar='SEVERITY',
+        help='Exit with code 1 only for findings of this severity or higher '
+             '(default: LOW, i.e. any finding)'
     )
     
     parser.add_argument(
@@ -158,7 +186,7 @@ def list_patterns(pattern_registry: PatternRegistry):
             by_severity[config.severity] = []
         by_severity[config.severity].append((name, config))
     
-    for severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']:
+    for severity in SEVERITIES:
         if severity in by_severity:
             print(f"\n{severity} Severity:")
             print("-" * 70)
@@ -177,6 +205,9 @@ def main():
     parser = create_parser()
     args = parser.parse_args()
     
+    # Diagnostics go to stderr; -v shows progress and per-file decisions
+    setup_logger(level=logging.DEBUG if args.verbose else logging.WARNING)
+    
     pattern_registry = PatternRegistry()
     
     if args.list_patterns:
@@ -184,30 +215,33 @@ def main():
         sys.exit(0)
     
     if not args.target:
-        parser.print_help()
-        sys.exit(1)
+        parser.print_help(sys.stderr)
+        sys.exit(EXIT_ERROR)
     
     is_remote = GitHandler.is_remote_url(args.target)
     
     if not is_remote and not Path(args.target).exists():
-        print(f"Error: Path does not exist: {args.target}")
-        sys.exit(1)
+        print(f"Error: Path does not exist: {args.target}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
     
-    whitelist_file = args.whitelist or '.leaktorch-ignore'
+    try:
+        scanner = SecretScanner(
+            pattern_registry=pattern_registry,
+            entropy_threshold=args.entropy,
+            scan_history=not args.no_history,
+            verbose=args.verbose,
+            ignore_gitignored=not args.include_gitignored,
+            max_file_size=args.max_file_size,
+            whitelist_file=args.whitelist
+        )
+    except LeakTorchError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
     
-    scanner = SecretScanner(
-        pattern_registry=pattern_registry,
-        entropy_threshold=args.entropy,
-        scan_history=not args.no_history,
-        verbose=args.verbose,
-        ignore_gitignored=not args.include_gitignored,
-        max_file_size=args.max_file_size,
-        whitelist_file=whitelist_file if Path(whitelist_file).exists() else None
-    )
-    
+    # The banner is printed once up front, before the (possibly slow) scan
     console_reporter = ReporterFactory.create(
         'console',
-        show_banner=not args.no_banner,
+        show_banner=False,
         verbose=args.verbose,
         mask_secrets=not args.show_secrets
     )
@@ -221,11 +255,10 @@ def main():
             print(f"Scanning {target_type}: {args.target}")
         
         findings = scanner.scan_repository(args.target, is_remote=is_remote)
-        statistics = scanner.get_statistics()
         
         if args.severity:
             findings = scanner.get_findings_by_severity(args.severity)
-            statistics['total_findings'] = len(findings)
+        statistics = scanner.get_statistics(findings)
         
         if args.quiet:
             console_reporter.print_summary(statistics)
@@ -233,37 +266,33 @@ def main():
             console_reporter.report(findings, statistics)
         
         if args.output:
-            reporter = ReporterFactory.create(
-                args.format,
-                pretty=True,
-                mask_secrets=not args.show_secrets
-            )
-            
+            reporter_kwargs = {'mask_secrets': not args.show_secrets}
             if args.format == 'json':
-                reporter.save(findings, statistics, args.output)
-            else:
-                report_content = reporter.report(findings, statistics)
-                with open(args.output, 'w') as f:
-                    f.write(report_content)
+                reporter_kwargs['pretty'] = True
+            reporter = ReporterFactory.create(args.format, **reporter_kwargs)
+            reporter.save(findings, statistics, args.output)
             
             print(f"\n✓ Report exported to: {args.output}")
         
-        exit_code = 1 if findings else 0
+        fail_levels = SEVERITIES[:SEVERITIES.index(args.fail_on) + 1]
+        failing = [f for f in findings if f.severity in fail_levels]
+        exit_code = EXIT_FINDINGS if failing else EXIT_CLEAN
         
-        if exit_code == 1 and not args.quiet:
-            print("\n⚠ Exiting with code 1 (secrets detected)")
+        if exit_code == EXIT_FINDINGS and not args.quiet:
+            print(f"\n⚠ Exiting with code 1 ({len(failing)} finding(s) at {args.fail_on} or above)")
         
         sys.exit(exit_code)
         
     except KeyboardInterrupt:
-        print("\n\nScan interrupted by user")
+        print("\n\nScan interrupted by user", file=sys.stderr)
         sys.exit(130)
     except Exception as e:
-        print(f"\nError: {e}")
+        message = str(e) if isinstance(e, LeakTorchError) else f"{type(e).__name__}: {e}"
+        print(f"\nError: {message}", file=sys.stderr)
         if args.verbose:
             import traceback
             traceback.print_exc()
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
 
 if __name__ == '__main__':

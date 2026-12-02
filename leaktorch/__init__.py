@@ -13,10 +13,8 @@ from .reporters import (
     ReporterFactory
 )
 
-# NEW: Import logging
 from .logger import logger, setup_logger
 
-# NEW: Import exceptions
 from .exceptions import (
     LeakTorchError,
     RepositoryError,
@@ -25,7 +23,6 @@ from .exceptions import (
     ConfigError
 )
 
-# NEW: Import utilities (optional, but good to have)
 from . import utils
 
 # Version
@@ -51,18 +48,18 @@ __all__ = [
     'SummaryReporter',
     'ReporterFactory',
     
-    # NEW: Logging
+    # Logging
     'logger',
     'setup_logger',
     
-    # NEW: Exceptions
+    # Exceptions
     'LeakTorchError',
     'RepositoryError',
     'ScanError',
     'PatternError',
     'ConfigError',
     
-    # NEW: Utils module
+    # Utils module
     'utils',
     
     # Metadata

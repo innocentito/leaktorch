@@ -2,22 +2,31 @@
 Setup configuration for LeakTorch
 """
 
+import re
 from setuptools import setup, find_packages
 from pathlib import Path
 
+here = Path(__file__).parent
+
 # Read README for long description
-readme_file = Path(__file__).parent / 'README.md'
+readme_file = here / 'README.md'
 long_description = readme_file.read_text(encoding='utf-8') if readme_file.exists() else ''
+
+# Regex instead of import: importing leaktorch would require its dependencies
+version = re.search(
+    r'^__version__ = [\'"]([^\'"]+)[\'"]',
+    (here / 'leaktorch' / '__init__.py').read_text(encoding='utf-8'),
+    re.MULTILINE
+).group(1)
 
 setup(
     name='leaktorch',
-    version='1.0.0',
+    version=version,
     author='LeakTorch Contributors',
-    author_email='contact@leaktorch.dev',
     description='Git Repository Secret Scanner - Detect accidentally committed secrets',
     long_description=long_description,
     long_description_content_type='text/markdown',
-    url='https://github.com/leaktorch/leaktorch',
+    url='https://github.com/innocentito/leaktorch',
     packages=find_packages(),
     classifiers=[
         'Development Status :: 4 - Beta',
@@ -26,15 +35,13 @@ setup(
         'Topic :: Software Development :: Quality Assurance',
         'License :: OSI Approved :: MIT License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.7',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
         'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
         'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
     ],
     keywords='security git secrets scanner leak detection credentials',
-    python_requires='>=3.7',
+    python_requires='>=3.10',
     install_requires=[
         'gitpython>=3.1.0',
         'colorama>=0.4.4',
@@ -48,15 +55,16 @@ setup(
             'mypy>=0.950',
         ],
     },
+    license='MIT',
     entry_points={
         'console_scripts': [
             'leaktorch=leaktorch.cli:main',
         ],
     },
     project_urls={
-        'Bug Reports': 'https://github.com/leaktorch/leaktorch/issues',
-        'Source': 'https://github.com/leaktorch/leaktorch',
-        'Documentation': 'https://github.com/leaktorch/leaktorch/wiki',
+        'Bug Reports': 'https://github.com/innocentito/leaktorch/issues',
+        'Source': 'https://github.com/innocentito/leaktorch',
+        'Documentation': 'https://github.com/innocentito/leaktorch#readme',
     },
     include_package_data=True,
     zip_safe=False,

@@ -38,16 +38,18 @@ LeakTorch helps you find API keys, tokens, passwords, and other sensitive inform
 ### From Source
 
 ```bash
-git clone https://github.com/yourusername/leaktorch.git
+git clone https://github.com/innocentito/leaktorch.git
 cd leaktorch
-pip install -r requirements.txt
+pip install -e .
 ```
 
-### Using pip (when published)
+### Directly from GitHub
 
 ```bash
-pip install . -e
+pip install git+https://github.com/innocentito/leaktorch.git
 ```
+
+Requires Python 3.10+ and `git` on the `PATH`.
 
 ## Quick Start
 
@@ -85,6 +87,9 @@ leaktorch /path/to/repo -v --entropy 5.0
 
 # Only show critical findings
 leaktorch /path/to/repo --severity CRITICAL
+
+# Only fail (exit code 1) for HIGH and CRITICAL findings
+leaktorch /path/to/repo --fail-on HIGH
 
 # Quiet mode (minimal output)
 leaktorch /path/to/repo --quiet -o report.json
@@ -157,12 +162,16 @@ leaktorch/
 │   ├── patterns.py          # Secret pattern definitions
 │   ├── finding.py           # Finding data structure
 │   ├── git_handler.py       # Git operations
+│   ├── gitignore_checker.py # .gitignore status via git check-ignore
 │   ├── reporters.py         # Output formatters
+│   ├── logger.py            # Logging setup
+│   ├── exceptions.py        # Exception hierarchy
 │   ├── utils.py             # Helper functions
-│   └──cli.py                # CLI entry point
+│   └── cli.py               # CLI entry point
+├── tests/                   # pytest suite
 ├── setup.py                 # Package setup
 ├── requirements.txt         # Dependencies
-└── README.md               # This file
+└── README.md                # This file
 ```
 
 ## API Usage
@@ -173,19 +182,15 @@ You can also use LeakTorch programmatically in your Python projects:
 from leaktorch import SecretScanner, PatternRegistry, ConsoleReporter
 
 # Initialize scanner
-scanner = SecretScanner(
-    entropy_threshold=4.5,
-    scan_history=True,
-    verbose=True
-)
+scanner = SecretScanner(scan_history=True)
 
-# Scan a repository
+# Scan a repository (raises RepositoryError if it cannot be opened)
 findings = scanner.scan_repository('/path/to/repo')
 
 # Get statistics
 stats = scanner.get_statistics()
 
-# Generate report
+# Generate report (secrets are masked unless mask_secrets=False)
 reporter = ConsoleReporter()
 reporter.report(findings, stats)
 
@@ -212,6 +217,16 @@ registry.register(PatternConfig(
     description='Custom API key for my service'
 ))
 
+# Key/value pattern: only the named group "secret" is reported, masked and
+# entropy-checked, not the key name
+registry.register(PatternConfig(
+    name='My Service Password',
+    pattern=r'myservice_password\s*=\s*["\']?(?P<secret>[^"\'\s]{12,})',
+    severity='HIGH',
+    ignore_case=True,   # patterns are case-sensitive by default
+    min_entropy=3.0     # skip low-randomness values like "aaaaaaaaaaaa"
+))
+
 # Use with scanner
 scanner = SecretScanner(pattern_registry=registry)
 ```
@@ -220,12 +235,46 @@ scanner = SecretScanner(pattern_registry=registry)
 
 ### Entropy Threshold
 
-The entropy threshold determines how random a string must be to be considered a potential secret. Higher values reduce false positives but may miss some secrets.
+The generic patterns (`api_key = ...`, `secret = ...`, `token = ...`) only report
+values that look random enough. The Shannon entropy of the **value** (not the key
+name) must reach the pattern's `min_entropy`:
 
-- Default: `4.5`
-- Recommended range: `4.0` - `5.5`
+- Default: `3.5` (random 32-character alphanumeric keys score about 4.2–5.0)
+- Hex-only values get a threshold 0.5 lower, as hex carries fewer bits per character
+- `--entropy X` overrides the threshold for all these patterns
 - Lower values: More sensitive (more findings, more false positives)
 - Higher values: Less sensitive (fewer findings, fewer false positives)
+
+### Whitelist
+
+Accepted findings can be listed in a `.leaktorch-ignore` file in the repository
+root (local repositories only), or in any file passed with `--whitelist FILE`.
+Entries are separated by `---`. A finding is whitelisted if it matches every key
+of one entry:
+
+```
+# Test fixture with a fake key
+type: Generic API Key
+file: tests/fixtures/*.py
+---
+file: docs/example.env
+line: 3
+---
+match: the-exact-secret-value
+```
+
+Allowed keys: `type` (pattern name), `file` (repo-relative path, globs allowed),
+`line`, `match` (the secret value). Unknown keys are an error, so a typo can never
+silently whitelist everything.
+
+### .gitignore Awareness
+
+For local repositories, every finding in the working tree is marked as protected
+(ignored by git) or not. LeakTorch asks `git check-ignore`, so the result matches
+git exactly: nested `.gitignore` files, `.git/info/exclude`, negations and anchored
+patterns. A file that matches an ignore pattern but is tracked anyway is **not**
+protected. By default findings in ignored files are hidden; show them with
+`--include-gitignored`.
 
 ### File Filtering
 
@@ -233,7 +282,11 @@ LeakTorch automatically skips:
 - Binary files (images, videos, executables)
 - Package manager directories (node_modules, vendor)
 - Build directories (dist, build, target)
+- Python virtualenvs (any directory containing `pyvenv.cfg`)
 - Lock files (package-lock.json, yarn.lock)
+
+Directories are matched as whole path segments, so `build` skips `build/` but not
+`rebuild/`. Test directories are scanned; findings there get a reduced severity.
 
 You can customize filtering:
 
@@ -243,27 +296,28 @@ from leaktorch import FileFilter
 # Add custom extensions to skip
 FileFilter.add_skip_extension('.custom')
 
-# Add custom paths to skip
-FileFilter.add_skip_path('my-ignore-dir/')
+# Add custom directories to skip (whole segments, globs allowed)
+FileFilter.add_skip_path('my-ignore-dir')
 ```
 
 ## Exit Codes
 
 LeakTorch uses exit codes to indicate scan results:
 
-- `0`: No secrets found (success)
-- `1`: Secrets detected (failure)
+- `0`: No findings at or above `--fail-on` (default `LOW`, i.e. none at all)
+- `1`: Findings at or above `--fail-on`
+- `2`: Error, nothing was scanned (path missing, not a git repository, clone failed, invalid whitelist)
 - `130`: Interrupted by user (Ctrl+C)
 
 This makes it easy to integrate with CI/CD pipelines:
 
 ```bash
-if python cli.py /path/to/repo; then
-    echo "No secrets found!"
-else
-    echo "Secrets detected! Review findings."
-    exit 1
-fi
+leaktorch /path/to/repo --fail-on HIGH
+case $? in
+    0) echo "No secrets found!" ;;
+    1) echo "Secrets detected! Review findings."; exit 1 ;;
+    *) echo "Scan failed."; exit 2 ;;
+esac
 ```
 
 ## CI/CD Integration
@@ -279,26 +333,24 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # Full history for scanning
       
       - name: Set up Python
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
+          python-version: '3.12'
       
       - name: Install LeakTorch
-        run: |
-          pip install gitpython colorama
-          git clone https://github.com/yourusername/leaktorch.git
+        run: pip install git+https://github.com/innocentito/leaktorch.git
       
       - name: Scan for secrets
-        run: python leaktorch/cli.py . -o report.json
+        run: leaktorch . --no-banner -o report.json
       
       - name: Upload report
         if: failure()
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           name: secret-scan-report
           path: report.json
@@ -309,11 +361,12 @@ jobs:
 ```yaml
 secret_scan:
   stage: test
-  image: python:3.9
+  image: python:3.12
+  variables:
+    GIT_DEPTH: 0  # Full history for scanning
   script:
-    - pip install gitpython colorama
-    - git clone https://github.com/yourusername/leaktorch.git
-    - python leaktorch/cli.py . -o report.json
+    - pip install git+https://github.com/innocentito/leaktorch.git
+    - leaktorch . --no-banner -o report.json
   artifacts:
     when: on_failure
     paths:
